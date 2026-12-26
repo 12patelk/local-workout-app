@@ -30,8 +30,14 @@
         if (snapshot.error) throw snapshot.error;
         return { history, health: snapshot.data?.daily ?? {} };
       },
-      async save(entry) {
-        const { data, error } = await client.from('workout_logs').insert(entry)
+      async save(entry, original) {
+        const table = client.from('workout_logs');
+        const query = original
+          ? table.update({ session_data: entry.session_data })
+              .eq('id', original.id).eq('user_id', entry.user_id)
+              .eq('session_data', JSON.stringify(original.session_data))
+          : table.insert(entry);
+        const { data, error } = await query
           .select('id,created_at,workout_date,split_name,option_name,phase,session_data').single();
         if (error) throw error;
         return data;
