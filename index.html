@@ -29,6 +29,14 @@
 
     <section id="sign-in" class="daily-panel" hidden>
       <h2>Sign in to your workout history</h2>
+      <form id="pin-sign-in" class="space-y-2">
+        <label for="workout-pin">Workout PIN</label>
+        <input class="w-full p-2 bg-gray-900 text-white rounded-lg border" type="password" id="workout-pin" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="current-password" required>
+        <button type="submit">Unlock workouts</button>
+        <p id="pin-sign-in-result" role="status"></p>
+      </form>
+      <details>
+        <summary>Use email instead</summary>
       <form id="sign-in-form" class="space-y-2">
         <label for="sign-in-email">Email</label>
         <input type="email" id="sign-in-email" autocomplete="email" required>
@@ -42,6 +50,7 @@
         <button type="submit">Finish sign-in</button>
         <p id="verify-sign-in-result" role="status"></p>
       </form>
+      </details>
     </section>
     <button type="button" id="sign-out" class="account-action" hidden>Sign out</button>
 
@@ -350,6 +359,42 @@
         }
       }
     }
+
+    document.getElementById('pin-sign-in').addEventListener('submit', async event => {
+      event.preventDefault();
+      const field = document.getElementById('workout-pin');
+      const result = document.getElementById('pin-sign-in-result');
+      const button = event.submitter;
+      const pin = field.value;
+      field.value = '';
+      button.disabled = true;
+      result.textContent = 'Signing in…';
+      try {
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/workout-pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (response.status === 429) {
+          result.textContent = 'Too many attempts. Try again in 10 minutes.';
+          return;
+        }
+        if (response.status === 400 || response.status === 401) {
+          result.textContent = 'Check your PIN and try again.';
+          return;
+        }
+        if (!response.ok) throw new Error('PIN sign-in failed');
+        const { access_token, refresh_token } = await response.json();
+        const { error } = await supabaseClient.auth.setSession({ access_token, refresh_token });
+        if (error) throw error;
+        result.textContent = '';
+      } catch {
+        result.textContent = 'Could not sign in right now. Try again in a moment.';
+      } finally {
+        button.disabled = false;
+      }
+    });
 
     document.getElementById('sign-in-form').addEventListener('submit', async event => {
       event.preventDefault();
