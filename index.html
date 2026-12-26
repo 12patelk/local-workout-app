@@ -36,8 +36,9 @@
       </form>
       <p id="sign-in-result" role="status"></p>
       <form id="verify-sign-in-form" class="space-y-2">
-        <label for="sign-in-link">Sign-in link or code from your email</label>
+        <label for="sign-in-link">Sign-in link, code, or localhost address</label>
         <input type="password" id="sign-in-link" autocomplete="off" autocapitalize="none" required>
+        <p>If your email opened localhost, copy the full address from that tab and paste it here.</p>
         <button type="submit">Finish sign-in</button>
         <p id="verify-sign-in-result" role="status"></p>
       </form>
@@ -358,9 +359,15 @@
       try {
         const { error } = await supabaseClient.auth.signInWithOtp({
           email: document.getElementById('sign-in-email').value.trim(),
-          options: { shouldCreateUser: true, emailRedirectTo: location.origin + location.pathname }
+          options: { shouldCreateUser: false, emailRedirectTo: location.origin + location.pathname }
         });
-        result.textContent = error ? 'Could not send a link. Check your email address or try again shortly.' : 'Copy the link or code from your email into the field below.';
+        if (error?.code === 'over_email_send_rate_limit') {
+          result.textContent = 'The email limit has been reached. Use your most recent email or the address from the localhost tab.';
+        } else if (error?.status === 429) {
+          result.textContent = 'Too many requests. Wait before asking for another email, or use the sign-in you already started.';
+        } else {
+          result.textContent = error ? 'Could not send a link. Check your sign-in email.' : 'Copy the link or code from your email into the field below.';
+        }
       } catch {
         result.textContent = 'Could not send a link. Try again shortly.';
       } finally {
@@ -376,6 +383,7 @@
       button.disabled = true;
       try {
         const value = field.value.trim();
+        field.value = '';
         let options;
         if (/^\d{6,10}$/.test(value)) {
           const email = document.getElementById('sign-in-email').value.trim();
@@ -384,6 +392,15 @@
         } else {
           let link;
           try { link = new URL(value); } catch { /* checked below */ }
+          if (link?.hostname === 'localhost' && ['http:', 'https:'].includes(link.protocol)) {
+            const fragment = new URLSearchParams(link.hash.slice(1));
+            const accessToken = fragment.get('access_token');
+            const refreshToken = fragment.get('refresh_token');
+            if (!accessToken || !refreshToken) throw new Error('Copy the full address from the localhost tab opened by your email link.');
+            const { error } = await supabaseClient.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+            result.textContent = error ? 'That session has expired. Use your newest sign-in email when available.' : '';
+            return;
+          }
           if (link?.origin !== new URL(SUPABASE_URL).origin || link.pathname !== '/auth/v1/verify' || !link.searchParams.get('token')) {
             throw new Error('Copy the sign-in link from the workout email, or enter its code.');
           }
@@ -391,9 +408,8 @@
         }
         const { error } = await supabaseClient.auth.verifyOtp(options);
         result.textContent = error ? 'The link or code could not be verified. Request a new one and try again.' : '';
-        if (!error) field.value = '';
       } catch (err) {
-        result.textContent = err.message;
+        result.textContent = err instanceof TypeError ? 'Could not complete sign-in. Check your connection and try again.' : err.message;
       } finally {
         button.disabled = false;
       }
@@ -892,3 +908,4 @@
   </script>
 </body>
 </html>
+
