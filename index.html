@@ -91,6 +91,7 @@
       <label class="daily-check"><input type="checkbox" id="lighter-day" onchange="loadWorkoutTemplate()"> Make today lighter</label>
     </section>
 
+    <section id="today-actions" class="daily-panel" hidden></section>
     <section id="daily-plan" class="daily-panel" aria-labelledby="daily-title" hidden>
       <p class="daily-meta" id="daily-meta"></p>
       <h2 id="daily-title"></h2>
@@ -307,7 +308,7 @@
 
     function showTracker() {
       document.getElementById('tracker').hidden = false;
-      loadWorkoutTemplate();
+      if (!resumeWorkout()) loadWorkoutTemplate();
     }
 
     function reconcileAuth(userId) {
@@ -317,6 +318,8 @@
       if (signedInUser === userId && syncedUser === userId && userId) return;
       if (signedInUser !== userId || !userId) {
         refreshId++;
+        if (signedInUser) forgetWorkout();
+        editing = null;
         signedInUser = userId;
         syncedUser = null;
         historyLogs = [];
@@ -348,7 +351,7 @@
         historyLogs = history;
         cloudHealth = health;
         status(`Synced privately · ${historyLogs.length} sessions in history`);
-        if (!currentSessionLifts.some(lift => lift.savedSets || lift.logWarmup || lift.extra || lift.edited)) {
+        if (!editing && !currentSessionLifts.some(lift => lift.savedSets || lift.logWarmup || lift.extra || lift.edited)) {
           routineDrafts.clear();
           showTracker();
         }
@@ -488,10 +491,115 @@
       }
     });
 
-    function loadWorkoutTemplate() {
+    let editing = null;
+    const draftStorageKey = () => 'workout:resume:' + (signedInUser || 'local');
+    const rowKey = row => row?.id ?? row?.created_at;
+
+    function rememberWorkout() {
+      if (!currentSessionLifts.length || saving || (!localMode && !syncedUser)) return;
+      try {
+        sessionStorage.setItem(draftStorageKey(), JSON.stringify({
+          date, selection: workoutSelect.value, trainingOverride, index: activeExerciseIdx,
+          plan: activePlan, lifts: currentSessionLifts, editing,
+          latest: rowKey(historyLogs[0]), preferences
+        }));
+      } catch { /* Storage can be disabled. */ }
+    }
+
+    function forgetWorkout() {
+      try { sessionStorage.removeItem(draftStorageKey()); } catch {}
+    }
+
+    function resumeWorkout() {
+      let saved;
+      try { saved = JSON.parse(sessionStorage.getItem(draftStorageKey())); } catch {}
+      if (!saved || saved.date !== date || saved.latest !== rowKey(historyLogs[0])) return false;
+      if (saved.editing && !historyLogs.some(row => rowKey(row) === rowKey(saved.editing))) return false;
+      editing = saved.editing;
+      workoutSelect.value = saved.selection;
+      trainingOverride = saved.trainingOverride;
+      environmentSelect.value = saved.preferences.environment;
+      homeEquipment.value = saved.preferences.equipment;
+      lighterDay.checked = saved.preferences.lighterDate === date;
+      loadWorkoutTemplate(saved);
+      return true;
+    }
+
+    const screen = document.getElementById('active-screen-container');
+    screen.addEventListener('input', rememberWorkout);
+    screen.addEventListener('change', rememberWorkout);
+
+    function editWorkout(row) {
+      const option = row.option_name.replace(/^Daily · /, '');
+      const index = routines.findIndex(r => r.split === row.split_name && r.option === option);
+      if (index < 0) return alert('This workout template is unavailable.');
+      editing = row;
+      workoutSelect.value = String(index);
+      trainingOverride = false;
+      loadWorkoutTemplate();
+      const remaining = new Map(Object.entries(row.session_data));
+      function fill(lift) {
+        const sets = remaining.get(lift.name);
+        if (!sets) return;
+        remaining.delete(lift.name);
+        lift.savedSets = {};
+        for (const set of sets) {
+          lift.id = set.exercise_id || lift.id;
+          if (set.set === 'Warmup') {
+            Object.assign(lift, { isComp: true, logWarmup: true, wuWeight: Number(set.weight), wuReps: Number(set.reps) });
+          } else {
+            lift.workWeight = Number(set.weight);
+            lift.sets = Math.max(lift.sets, Number(set.set));
+            lift.savedSets[Number(set.set) - 1] = Number(set.reps);
+          }
+        }
+      }
+      currentSessionLifts.forEach(fill);
+      for (const lift of currentSessionLifts) {
+        const swap = EXERCISE_ALTERNATIVES[lift.name]?.find(name => remaining.has(name));
+        if (!lift.savedSets && swap) {
+          lift.originalName = lift.name;
+          lift.name = swap;
+          fill(lift);
+        }
+      }
+      for (const name of remaining.keys()) {
+        const lift = withHistory({ name, sets: 3, reps: '8-12' });
+        fill(lift);
+        currentSessionLifts.push(lift);
+      }
+      renderTabsAndScreen();
+      rememberWorkout();
+    }
+
+    function showEditActions() {
+      const panel = document.getElementById('today-actions');
+      panel.replaceChildren();
+      saveButton.textContent = editing ? 'Update' : '💾 Save';
+      for (const control of [workoutSelect, environmentSelect, homeEquipment, lighterDay]) control.disabled = Boolean(editing);
+      const rows = historyLogs.filter(row => row.workout_date === date);
+      for (const row of editing ? [editing] : rows) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = editing ? 'Cancel edit' : 'Edit today’s workout · ' + row.split_name + (rows.length > 1 ? ' · ' + row.option_name : '');
+        button.onclick = () => {
+          if (saving) return;
+          if (!editing) return editWorkout(row);
+          editing = null;
+          forgetWorkout();
+          workoutSelect.value = 'daily';
+          loadWorkoutTemplate();
+        };
+        panel.append(button);
+      }
+      panel.hidden = !panel.childElementCount;
+    }
+
+    function loadWorkoutTemplate(saved = null) {
       if (!localMode && !syncedUser) return;
       const today = DailyWorkout.localDate();
       if (date !== today) {
+        editing = null;
         date = today;
         routineDrafts.clear();
         trainingOverride = false;
@@ -503,9 +611,12 @@
       preferences = { environment: env, equipment, lighterDate: lighterDay.checked ? date : null };
       try { localStorage.setItem(preferencesKey, JSON.stringify(preferences)); } catch { /* planner still runs */ }
       const choice = workoutSelect.value === 'daily' ? null : routines[Number(workoutSelect.value)];
-      const adaptive = !choice || env === 'Home' || lighterDay.checked;
+      const adaptive = editing?.option_name.startsWith('Daily · ') || !choice || env === 'Home' || lighterDay.checked;
       activeDraftKey = JSON.stringify([date, workoutSelect.value, env, env === 'Home' ? equipment : '', lighterDay.checked, !choice && trainingOverride]);
 
+      if (editing) activeDraftKey = 'edit:' + rowKey(editing);
+      if (saved) routineDrafts.set(activeDraftKey, { plan: saved.plan, lifts: saved.lifts });
+      else if (editing) routineDrafts.delete(activeDraftKey);
       if (!routineDrafts.has(activeDraftKey)) {
         const plan = adaptive ? DailyWorkout.plan({
           date, environment: env, equipment, lighter: lighterDay.checked,
@@ -518,7 +629,7 @@
       const draft = routineDrafts.get(activeDraftKey);
       activePlan = draft.plan;
       currentSessionLifts = draft.lifts;
-      activeExerciseIdx = 0;
+      activeExerciseIdx = saved?.index ?? 0;
       saveButton.disabled = saving;
       renderTabsAndScreen();
     }
@@ -529,6 +640,7 @@
     }
 
     function updateDailyPlan() {
+      showEditActions();
       document.getElementById('daily-plan').hidden = !activePlan;
       document.getElementById('session-controls').hidden = !currentSessionLifts.length;
       if (!activePlan) return;
@@ -646,6 +758,7 @@
 
     function renderTabsAndScreen() {
       updateDailyPlan();
+      rememberWorkout();
       const tabsHeader = document.getElementById('tabs-header');
       tabsHeader.innerHTML = '';
       if (!currentSessionLifts.length) {
@@ -706,7 +819,7 @@
             <span class="text-[10px] font-bold uppercase tracking-wider ${lift.isComp ? 'text-amber-400' : 'text-blue-400'}">
               ${lift.isComp ? '🔥 Compound Lift' : '⚡ Accessory Lift'}
             </span>
-            <h2 class="text-xl font-bold text-white mt-0.5">${lift.name}</h2>
+            <h2 class="text-xl font-bold text-white mt-0.5">${lift.name.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</h2>
           </div>
           <span class="text-xs bg-gray-900 px-2 py-1 rounded text-gray-300 border border-gray-700">
             ${lift.sets} sets × ${lift.reps}${lift.perSide ? ' / side' : ' reps'}
@@ -869,6 +982,7 @@
       if (!currentSessionLifts.length || !localMode && (!signedInUser || signedInUser !== syncedUser)) return;
       const userId = signedInUser;
       const { split, option } = activePlan ?? routines[Number(workoutSelect.value)];
+      const original = editing;
       const draftKey = activeDraftKey;
       const phase = activePlan?.phase ?? 'Phase 1';
       const optionName = workoutSelect.value === 'daily' ? `Daily · ${option}` : option;
@@ -910,21 +1024,37 @@
       };
 
       saving = true;
+      document.getElementById('tracker').inert = true;
       refreshId++;
       saveButton.disabled = true;
       try {
         if (localMode) {
-          entry.created_at = new Date().toISOString();
-          localStorage.setItem(localHistoryKey, JSON.stringify([entry, ...readStorage(localHistoryKey, [])]));
+          const rows = readStorage(localHistoryKey, []);
+          if (original) {
+            const index = rows.findIndex(row => rowKey(row) === rowKey(original));
+            if (index < 0 || JSON.stringify(rows[index].session_data) !== JSON.stringify(original.session_data))
+              throw new Error('Workout unavailable or changed. Reload before editing.');
+            rows[index] = { ...original, session_data: sessionData };
+          } else {
+            entry.created_at = new Date().toISOString();
+            rows.unshift(entry);
+          }
+          localStorage.setItem(localHistoryKey, JSON.stringify(rows));
         } else {
-          Object.assign(entry, await cloud.save({ ...entry, user_id: userId }));
+          Object.assign(entry, await cloud.save({ ...entry, user_id: userId }, original));
           if (signedInUser !== userId) return;
         }
-        historyLogs.unshift(entry);
+        if (original) {
+          historyLogs = historyLogs.map(row => rowKey(row) === rowKey(original) ? { ...original, session_data: sessionData } : row);
+        } else historyLogs.unshift(entry);
         status(`Saved ${localMode ? 'on this browser' : 'to Supabase'} · ${historyLogs.length} sessions in history`);
         if (JSON.stringify(draft) === draftSnapshot) {
           routineDrafts.delete(draftKey);
           if (currentSessionLifts === draft) {
+            forgetWorkout();
+            editing = null;
+            routineDrafts.clear();
+            workoutSelect.value = 'daily';
             trainingOverride = false;
             loadWorkoutTemplate();
           }
@@ -934,6 +1064,7 @@
         if (signedInUser === userId) alert(`⚠️ Save failed: ${err.message}`);
       } finally {
         saving = false;
+        document.getElementById('tracker').inert = false;
         saveButton.disabled = false;
       }
     }
