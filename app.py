@@ -1201,17 +1201,20 @@ for idx, ((lift_obj, is_comp), tab) in enumerate(zip(all_raw_lifts, tabs)):
       sets_data.append({"set": "Warmup", "weight": wu_w, "reps": wu_r})
 
     st.markdown("#### **Working Sets**")
+    extra_key = f"extra_sets_{datetime.date.today()}_{split_choice}_{option_choice}_{phase_choice}_{idx}_{selected_lift_name}"
+    set_count = lift_obj["sets"] + st.session_state.get(extra_key, 0)
     working_weight = st.number_input(
-        f"Working Weight (lbs) for all {lift_obj['sets']} sets:",
+        f"Working Weight (lbs) for all {set_count} sets:",
         min_value=0.0,
         value=default_working_weight,
         step=2.5,
         key=f"ex_{idx}_working_weight_{selected_lift_name}",
     )
 
-    rep_cols = st.columns(lift_obj["sets"])
-    for s in range(1, lift_obj["sets"] + 1):
-      with rep_cols[s - 1]:
+    for s in range(1, set_count + 1):
+      if (s - 1) % 4 == 0:
+        rep_cols = st.columns(min(4, set_count))
+      with rep_cols[(s - 1) % 4]:
         # Pre-default rep input to previous set's reps if available
         last_rep_val = 0
         if last_entry and isinstance(last_entry, list):
@@ -1232,6 +1235,10 @@ for idx, ((lift_obj, is_comp), tab) in enumerate(zip(all_raw_lifts, tabs)):
             key=f"ex_{idx}_s{s}_r_{selected_lift_name}",
         )
         sets_data.append({"set": s, "weight": working_weight, "reps": r})
+
+    if st.button("+ Add set", key=f"add_set_{idx}"):
+      st.session_state[extra_key] = st.session_state.get(extra_key, 0) + 1
+      st.rerun()
 
     # Rest Timer
     timer_placeholder = st.empty()
