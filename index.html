@@ -318,7 +318,7 @@
       if (signedInUser === userId && syncedUser === userId && userId) return;
       if (signedInUser !== userId || !userId) {
         refreshId++;
-        if (signedInUser) forgetWorkout();
+        if (signedInUser) { forgetWorkout(); forgetWorkout(true); }
         editing = null;
         signedInUser = userId;
         syncedUser = null;
@@ -351,7 +351,7 @@
         historyLogs = history;
         cloudHealth = health;
         status(`Synced privately · ${historyLogs.length} sessions in history`);
-        if (!editing && !currentSessionLifts.some(lift => lift.savedSets || lift.logWarmup || lift.extra || lift.edited)) {
+        if (!editing && !inProgress(currentSessionLifts)) {
           routineDrafts.clear();
           showTracker();
         }
@@ -495,10 +495,14 @@
     const draftStorageKey = () => 'workout:resume:' + (signedInUser || 'local');
     const rowKey = row => row?.id ?? row?.created_at;
 
+    function inProgress(lifts) {
+      return lifts.some(lift => lift.savedSets || lift.logWarmup || lift.extra || lift.edited);
+    }
+
     function rememberWorkout() {
       if (!currentSessionLifts.length || saving || (!localMode && !syncedUser)) return;
       try {
-        sessionStorage.setItem(draftStorageKey(), JSON.stringify({
+        sessionStorage.setItem(draftStorageKey() + (editing ? ":edit" : ""), JSON.stringify({
           date, selection: workoutSelect.value, trainingOverride, index: activeExerciseIdx,
           plan: activePlan, lifts: currentSessionLifts, editing,
           latest: rowKey(historyLogs[0]), preferences
@@ -506,16 +510,22 @@
       } catch { /* Storage can be disabled. */ }
     }
 
-    function forgetWorkout() {
-      try { sessionStorage.removeItem(draftStorageKey()); } catch {}
+    function forgetWorkout(edit = false) {
+      try { sessionStorage.removeItem(draftStorageKey() + (edit ? ":edit" : "")); } catch {}
     }
 
     function resumeWorkout() {
       let saved;
-      try { saved = JSON.parse(sessionStorage.getItem(draftStorageKey())); } catch {}
-      if (!saved || saved.date !== date || saved.latest !== rowKey(historyLogs[0])) return false;
+      try {
+        saved = JSON.parse(sessionStorage.getItem(draftStorageKey() + ':edit')) ??
+          JSON.parse(sessionStorage.getItem(draftStorageKey()));
+      } catch {}
+      if (!saved) return false;
+      if (!saved.editing && !inProgress(saved.lifts) &&
+          (saved.date !== DailyWorkout.localDate() || saved.latest !== rowKey(historyLogs[0]))) return false;
       if (saved.editing && !historyLogs.some(row => rowKey(row) === rowKey(saved.editing))) return false;
       editing = saved.editing;
+      date = editing?.workout_date ?? saved.date;
       workoutSelect.value = saved.selection;
       trainingOverride = saved.trainingOverride;
       environmentSelect.value = saved.preferences.environment;
@@ -530,11 +540,12 @@
     screen.addEventListener('change', rememberWorkout);
 
     function editWorkout(row) {
-      const option = row.option_name.replace(/^Daily · /, '');
+      const option = (row.option_name || '').replace(/^Daily · /, '');
       const index = routines.findIndex(r => r.split === row.split_name && r.option === option);
-      if (index < 0) return alert('This workout template is unavailable.');
+      if (!inProgress(currentSessionLifts)) forgetWorkout();
+      date = row.workout_date;
       editing = row;
-      workoutSelect.value = String(index);
+      workoutSelect.value = index < 0 ? 'daily' : String(index);
       trainingOverride = false;
       loadWorkoutTemplate();
       const remaining = new Map(Object.entries(row.session_data));
@@ -548,7 +559,11 @@
           if (set.set === 'Warmup') {
             Object.assign(lift, { isComp: true, logWarmup: true, wuWeight: Number(set.weight), wuReps: Number(set.reps) });
           } else {
-            lift.workWeight = Number(set.weight);
+            if (!lift.originalWeights) {
+              lift.originalWeights = {};
+              lift.workWeight = Number(set.weight);
+            }
+            lift.originalWeights[set.set] = Number(set.weight);
             lift.sets = Math.max(lift.sets, Number(set.set));
             lift.savedSets[Number(set.set) - 1] = Number(set.reps);
           }
@@ -576,30 +591,67 @@
       const panel = document.getElementById('today-actions');
       panel.replaceChildren();
       saveButton.textContent = editing ? 'Update' : '💾 Save';
-      for (const control of [workoutSelect, environmentSelect, homeEquipment, lighterDay]) control.disabled = Boolean(editing);
-      const rows = historyLogs.filter(row => row.workout_date === date);
-      for (const row of editing ? [editing] : rows) {
+      for (const control of [workoutSelect, environmentSelect, homeEquipment, lighterDay]) control.disabled = Boolean(editing) || date !== DailyWorkout.localDate();
+      function action(label, handler, parent = panel) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.textContent = editing ? 'Cancel edit' : 'Edit today’s workout · ' + row.split_name + (rows.length > 1 ? ' · ' + row.option_name : '');
-        button.onclick = () => {
-          if (saving) return;
-          if (!editing) return editWorkout(row);
-          editing = null;
-          forgetWorkout();
-          workoutSelect.value = 'daily';
-          loadWorkoutTemplate();
-        };
-        panel.append(button);
+        button.textContent = label;
+        button.onclick = () => { if (!saving) handler(); };
+        parent.append(button);
+      }
+      function note(text) {
+        const line = document.createElement('p');
+        line.textContent = text;
+        panel.append(line);
+      }
+      const label = row => row.split_name.split(' (')[0] + ' · ' + row.workout_date;
+      if (editing) {
+        note('Editing ' + label(editing) + ' · ' + editing.option_name);
+        action('Cancel edit', finishEdit);
+      } else {
+        if (date !== DailyWorkout.localDate()) {
+          note('Workout started ' + date + '. Save to keep it on that date.');
+          action('Discard and go to today', () => {
+            if (!confirm('Discard this unfinished workout?')) return;
+            forgetWorkout();
+            workoutSelect.value = 'daily';
+            loadWorkoutTemplate();
+          });
+        }
+        if (historyLogs.length) {
+          const last = historyLogs[0];
+          action('Edit last workout · ' + label(last), () => editWorkout(last));
+          const history = document.createElement('details');
+          history.className = 'menu-controls';
+          const summary = document.createElement('summary');
+          summary.textContent = 'Workout history';
+          const picker = document.createElement('select');
+          picker.setAttribute('aria-label', 'Saved workout');
+          historyLogs.forEach((row, i) => {
+            const time = new Date(row.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+            picker.add(new Option(label(row) + ' · ' + row.option_name + ' · ' + time, i));
+          });
+          history.append(summary, picker);
+          action('Edit selected workout', () => editWorkout(historyLogs[picker.value]), history);
+          panel.append(history);
+        }
       }
       panel.hidden = !panel.childElementCount;
+    }
+
+    function finishEdit() {
+      forgetWorkout(true);
+      editing = null;
+      routineDrafts.clear();
+      workoutSelect.value = 'daily';
+      trainingOverride = false;
+      if (!resumeWorkout()) loadWorkoutTemplate();
     }
 
     function loadWorkoutTemplate(saved = null) {
       if (!localMode && !syncedUser) return;
       const today = DailyWorkout.localDate();
-      if (date !== today) {
-        editing = null;
+      if (!editing && !saved && date !== today) {
         date = today;
         routineDrafts.clear();
         trainingOverride = false;
@@ -608,14 +660,17 @@
       const env = environmentSelect.value;
       const equipment = homeEquipment.value;
       document.getElementById('home-equipment-row').hidden = env !== 'Home';
-      preferences = { environment: env, equipment, lighterDate: lighterDay.checked ? date : null };
-      try { localStorage.setItem(preferencesKey, JSON.stringify(preferences)); } catch { /* planner still runs */ }
+      if (!editing && date === today) {
+        preferences = { environment: env, equipment, lighterDate: lighterDay.checked ? date : null };
+        try { localStorage.setItem(preferencesKey, JSON.stringify(preferences)); } catch { /* planner still runs */ }
+      }
       const choice = workoutSelect.value === 'daily' ? null : routines[Number(workoutSelect.value)];
-      const adaptive = editing?.option_name.startsWith('Daily · ') || !choice || env === 'Home' || lighterDay.checked;
+      const adaptive = editing?.option_name?.startsWith('Daily · ') || !choice || env === 'Home' || lighterDay.checked;
       activeDraftKey = JSON.stringify([date, workoutSelect.value, env, env === 'Home' ? equipment : '', lighterDay.checked, !choice && trainingOverride]);
 
       if (editing) activeDraftKey = 'edit:' + rowKey(editing);
       if (saved) routineDrafts.set(activeDraftKey, { plan: saved.plan, lifts: saved.lifts });
+      else if (editing && !choice) routineDrafts.set(activeDraftKey, { plan: null, lifts: [] });
       else if (editing) routineDrafts.delete(activeDraftKey);
       if (!routineDrafts.has(activeDraftKey)) {
         const plan = adaptive ? DailyWorkout.plan({
@@ -641,7 +696,7 @@
 
     function updateDailyPlan() {
       showEditActions();
-      document.getElementById('daily-plan').hidden = !activePlan;
+      document.getElementById('daily-plan').hidden = editing || !activePlan;
       document.getElementById('session-controls').hidden = !currentSessionLifts.length;
       if (!activePlan) return;
       const { title, phase, week, cycleLength, health, prep, description, lifts, minutes, lighter, latest, completedToday, blockSession } = activePlan;
@@ -664,7 +719,7 @@
         ? [health.signals.join(' ') || health.context, snapshot].filter(Boolean).join(' ') : '';
       document.getElementById('daily-completed').hidden = completedToday || !historyLogs.some(row => row.workout_date === date);
       const override = document.getElementById('day-override');
-      override.hidden = workoutSelect.value !== 'daily' || (lifts.length > 0 && !trainingOverride);
+      override.hidden = date !== DailyWorkout.localDate() || workoutSelect.value !== 'daily' || (lifts.length > 0 && !trainingOverride);
       override.textContent = trainingOverride ? 'Return to today’s plan' : completedToday ? 'Start another workout' : 'Train today instead';
       document.getElementById('pre-gym').hidden = !lifts.length || environmentSelect.value !== 'Gym';
       document.getElementById('prep-list').replaceChildren(...prep.map(item => {
@@ -981,7 +1036,7 @@
       if (saving) return;
       if (!currentSessionLifts.length || !localMode && (!signedInUser || signedInUser !== syncedUser)) return;
       const userId = signedInUser;
-      const { split, option } = activePlan ?? routines[Number(workoutSelect.value)];
+      const { split, option } = activePlan ?? routines[Number(workoutSelect.value)] ?? {};
       const original = editing;
       const draftKey = activeDraftKey;
       const phase = activePlan?.phase ?? 'Phase 1';
@@ -1006,7 +1061,7 @@
             alert(`Enter a working weight for ${lift.name} (0 for bodyweight).`);
             return;
           }
-          setsData.push({ exercise_id: lift.id, set: s + 1, weight: Number(lift.workWeight), reps });
+          setsData.push({ exercise_id: lift.id, set: s + 1, weight: Number(!lift.edited ? lift.originalWeights?.[s + 1] ?? lift.workWeight : lift.workWeight), reps });
         }
         if (setsData.length) (sessionData[lift.name] ??= []).push(...setsData);
       }
@@ -1051,8 +1106,8 @@
         if (JSON.stringify(draft) === draftSnapshot) {
           routineDrafts.delete(draftKey);
           if (currentSessionLifts === draft) {
+            if (original) return finishEdit();
             forgetWorkout();
-            editing = null;
             routineDrafts.clear();
             workoutSelect.value = 'daily';
             trainingOverride = false;
@@ -1069,17 +1124,20 @@
       }
     }
 
+    function checkMidnight() {
+      if (saving || editing || DailyWorkout.localDate() === date) return;
+      if (inProgress(currentSessionLifts)) updateDailyPlan();
+      else loadWorkoutTemplate();
+    }
+
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
-      if (localMode) {
-        if (DailyWorkout.localDate() !== date) loadWorkoutTemplate();
-      } else if (signedInUser) {
+      checkMidnight();
+      if (!localMode && signedInUser) {
         refreshHistory();
       }
     });
-    setInterval(() => {
-      if (DailyWorkout.localDate() !== date && !saving) loadWorkoutTemplate();
-    }, 30000);
+    setInterval(checkMidnight, 30000);
     window.onload = initApp;
   </script>
 </body>
